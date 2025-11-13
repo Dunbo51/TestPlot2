@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from typing import Dict, List
 import asyncio
 import time
+import pandas as pd
 
 from telegram import Update
 from telegram.ext import (
@@ -22,6 +23,7 @@ from telegram.ext import (
 )
 from dotenv import load_dotenv
 import yfinance as yf
+import requests
 import matplotlib
 matplotlib.use('Agg')  # Backend non-interactif pour les serveurs
 import matplotlib.pyplot as plt
@@ -30,20 +32,27 @@ import matplotlib.dates as mdates
 # Configuration du logging
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO
+    level=logging.DEBUG
 )
 logger = logging.getLogger(__name__)
+
+# Activer le mode verbose pour les modules importants
+logging.getLogger('telegram').setLevel(logging.DEBUG)
+logging.getLogger('httpx').setLevel(logging.WARNING)  # Réduire le bruit de httpx
 
 # Charger les variables d'environnement
 load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
+ALPHAVANTAGE_API_KEY = os.getenv('ALPHAVANTAGE_API_KEY', 'demo')
 
 # Fichier pour stocker les alertes
 ALERTS_FILE = 'data/alerts.json'
 
 # Cache pour les prix (éviter le rate limiting)
 price_cache = {}
-CACHE_DURATION = 60  # secondes
+CACHE_DURATION = 300  # 5 minutes au lieu de 60 secondes
+last_request_time = 0
+MIN_REQUEST_INTERVAL = 3  # 3 secondes minimum entre chaque requête
 
 
 class AlertManager:
@@ -106,8 +115,117 @@ class AlertManager:
 alert_manager = AlertManager(ALERTS_FILE)
 
 
+def get_stock_price_alphavantage(symbol: str):
+    """Récupère le prix d'une action via Alpha Vantage (alternative à Yahoo)"""
+    try:
+        url = f'https://www.alphavantage.co/query'
+        params = {
+            'function': 'GLOBAL_QUOTE',
+            'symbol': symbol,
+            'apikey': ALPHAVANTAGE_API_KEY
+        }
+
+        response = requests.get(url, params=params, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+
+        if 'Global Quote' not in data or not data['Global Quote']:
+            logger.warning(f"Alpha Vantage: Aucune donnée pour {symbol}")
+            return None
+
+        quote = data['Global Quote']
+        current_price = float(quote.get('05. price', 0))
+        previous_close = float(quote.get('08. previous close', 0))
+
+        if current_price == 0:
+            return None
+
+        return {
+            'current_price': current_price,
+            'previous_close': previous_close,
+            'currency': 'USD',  # Alpha Vantage retourne principalement en USD
+            'company_name': symbol,
+            'timestamp': datetime.now(),
+            'source': 'Alpha Vantage'
+        }
+
+    except Exception as e:
+        logger.error(f"Erreur Alpha Vantage pour {symbol}: {e}")
+        return None
+
+
+def get_historical_data_alphavantage(symbol: str, period: str):
+    """Récupère les données historiques via Alpha Vantage"""
+    try:
+        url = 'https://www.alphavantage.co/query'
+        params = {
+            'function': 'TIME_SERIES_DAILY',
+            'symbol': symbol,
+            'outputsize': 'full' if period in ['1y', '2y', '5y', '10y'] else 'compact',
+            'apikey': ALPHAVANTAGE_API_KEY
+        }
+
+        logger.info(f"Récupération données historiques Alpha Vantage pour {symbol}")
+        response = requests.get(url, params=params, timeout=15)
+        response.raise_for_status()
+        data = response.json()
+
+        if 'Time Series (Daily)' not in data:
+            logger.warning(f"Alpha Vantage: Aucune donnée historique pour {symbol}")
+            return None
+
+        # Convertir en DataFrame pandas comme yfinance
+        time_series = data['Time Series (Daily)']
+        df_data = []
+
+        for date_str, values in time_series.items():
+            df_data.append({
+                'Date': pd.to_datetime(date_str),
+                'Close': float(values['4. close']),
+                'Open': float(values['1. open']),
+                'High': float(values['2. high']),
+                'Low': float(values['3. low']),
+                'Volume': int(values['5. volume'])
+            })
+
+        df = pd.DataFrame(df_data)
+        df.set_index('Date', inplace=True)
+        df.sort_index(inplace=True)
+
+        # Filtrer selon la période demandée
+        now = datetime.now()
+        if period == '5d':
+            start_date = now - timedelta(days=5)
+        elif period == '1mo':
+            start_date = now - timedelta(days=30)
+        elif period == '3mo':
+            start_date = now - timedelta(days=90)
+        elif period == '6mo':
+            start_date = now - timedelta(days=180)
+        elif period == '1y':
+            start_date = now - timedelta(days=365)
+        elif period == '2y':
+            start_date = now - timedelta(days=730)
+        elif period == '5y':
+            start_date = now - timedelta(days=1825)
+        elif period == '10y':
+            start_date = now - timedelta(days=3650)
+        else:
+            start_date = now - timedelta(days=30)
+
+        df = df[df.index >= pd.to_datetime(start_date)]
+        logger.info(f"Données Alpha Vantage: {len(df)} lignes après filtrage")
+
+        return df
+
+    except Exception as e:
+        logger.error(f"Erreur récupération historique Alpha Vantage pour {symbol}: {e}")
+        return None
+
+
 def get_stock_price(symbol: str):
     """Récupère le prix d'une action avec cache pour éviter le rate limiting"""
+    global last_request_time
     current_time = time.time()
 
     # Vérifier si on a une version en cache
@@ -117,43 +235,64 @@ def get_stock_price(symbol: str):
             logger.info(f"Prix de {symbol} récupéré du cache")
             return cached_data
 
-    # Récupérer les nouvelles données
+    # Attendre si la dernière requête est trop récente
+    time_since_last = current_time - last_request_time
+    if time_since_last < MIN_REQUEST_INTERVAL:
+        sleep_time = MIN_REQUEST_INTERVAL - time_since_last
+        logger.info(f"Attente de {sleep_time:.1f}s pour éviter le rate limiting")
+        time.sleep(sleep_time)
+
+    last_request_time = time.time()
+
+    # Essayer d'abord Yahoo Finance
     try:
+        logger.info(f"Tentative de récupération via Yahoo Finance pour {symbol}")
         ticker = yf.Ticker(symbol)
         # Utiliser l'historique au lieu de info (moins restrictif)
         hist = ticker.history(period="5d")
 
-        if hist.empty:
-            return None
+        if not hist.empty:
+            # Récupérer le dernier prix et le prix de clôture précédent
+            current_price = hist['Close'].iloc[-1]
+            previous_close = hist['Close'].iloc[-2] if len(hist) > 1 else current_price
 
-        # Récupérer le dernier prix et le prix de clôture précédent
-        current_price = hist['Close'].iloc[-1]
-        previous_close = hist['Close'].iloc[-2] if len(hist) > 1 else current_price
+            # Essayer de récupérer les infos supplémentaires
+            info = {}
+            try:
+                info = ticker.info
+            except Exception as e:
+                logger.warning(f"Impossible de récupérer les infos complètes pour {symbol}: {e}")
 
-        # Essayer de récupérer les infos supplémentaires
-        info = {}
-        try:
-            info = ticker.info
-        except Exception as e:
-            logger.warning(f"Impossible de récupérer les infos complètes pour {symbol}: {e}")
+            data = {
+                'current_price': float(current_price),
+                'previous_close': float(previous_close),
+                'currency': info.get('currency', 'USD'),
+                'company_name': info.get('longName', symbol),
+                'timestamp': datetime.now(),
+                'source': 'Yahoo Finance'
+            }
 
-        data = {
-            'current_price': float(current_price),
-            'previous_close': float(previous_close),
-            'currency': info.get('currency', 'USD'),
-            'company_name': info.get('longName', symbol),
-            'timestamp': datetime.now()
-        }
+            # Mettre en cache
+            price_cache[symbol] = (data, current_time)
+            logger.info(f"Prix de {symbol} récupéré via Yahoo Finance et mis en cache")
 
-        # Mettre en cache
-        price_cache[symbol] = (data, current_time)
-        logger.info(f"Prix de {symbol} mis en cache")
-
-        return data
+            return data
 
     except Exception as e:
-        logger.error(f"Erreur lors de la récupération du prix de {symbol}: {e}")
-        return None
+        logger.warning(f"Yahoo Finance a échoué pour {symbol}: {e}")
+
+    # Si Yahoo échoue, essayer Alpha Vantage
+    logger.info(f"Tentative de récupération via Alpha Vantage pour {symbol}")
+    data = get_stock_price_alphavantage(symbol)
+
+    if data:
+        # Mettre en cache
+        price_cache[symbol] = (data, current_time)
+        logger.info(f"Prix de {symbol} récupéré via Alpha Vantage et mis en cache")
+        return data
+
+    logger.error(f"Impossible de récupérer le prix de {symbol} via aucune source")
+    return None
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -216,94 +355,139 @@ Exemple : /removealert 0
 
 async def get_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Commande /price - Obtenir le prix actuel d'une action"""
+    logger.info(f"=== DEBUT get_price ===")
     logger.info(f"Commande /price reçue de l'utilisateur {update.effective_user.id}")
-    if not context.args or len(context.args) < 1:
-        await update.message.reply_text(
-            "❌ Usage: /price <SYMBOLE>\nExemple : /price AAPL"
-        )
-        return
 
-    symbol = context.args[0].upper()
-    await update.message.reply_text(f"🔍 Recherche du prix de {symbol}...")
+    try:
+        if not context.args or len(context.args) < 1:
+            logger.info("Pas d'argument fourni")
+            await update.message.reply_text(
+                "❌ Usage: /price <SYMBOLE>\nExemple : /price AAPL"
+            )
+            return
 
-    # Récupérer les données avec cache
-    data = get_stock_price(symbol)
+        symbol = context.args[0].upper()
+        logger.info(f"Symbole demandé: {symbol}")
 
-    if data is None:
-        await update.message.reply_text(
-            f"❌ Action '{symbol}' non trouvée.\n"
-            "Vérifiez le symbole (ex: AAPL, TSLA, MC.PA)"
-        )
-        return
+        await update.message.reply_text(f"🔍 Recherche du prix de {symbol}...")
+        logger.info("Message de recherche envoyé")
 
-    # Extraire les informations
-    current_price = data['current_price']
-    previous_close = data['previous_close']
-    currency = data['currency']
-    company_name = data['company_name']
+        # Récupérer les données avec cache
+        logger.info("Appel de get_stock_price")
+        data = get_stock_price(symbol)
+        logger.info(f"Données reçues: {data}")
 
-    # Calculer la variation
-    if previous_close > 0:
-        change = current_price - previous_close
-        change_percent = (change / previous_close) * 100
-        change_emoji = "📈" if change >= 0 else "📉"
-        change_sign = "+" if change >= 0 else ""
-    else:
-        change_emoji = "💹"
-        change_sign = ""
-        change = 0
-        change_percent = 0
+        if data is None:
+            logger.info("Aucune donnée trouvée")
+            await update.message.reply_text(
+                f"❌ Action '{symbol}' non trouvée.\n"
+                "Vérifiez le symbole (ex: AAPL, TSLA, MC.PA)"
+            )
+            return
 
-    # Formater le message
-    message = f"""
+        # Extraire les informations
+        current_price = data['current_price']
+        previous_close = data['previous_close']
+        currency = data['currency']
+        company_name = data['company_name']
+        logger.info(f"Prix extrait: {current_price} {currency}")
+
+        # Calculer la variation
+        if previous_close > 0:
+            change = current_price - previous_close
+            change_percent = (change / previous_close) * 100
+            change_emoji = "📈" if change >= 0 else "📉"
+            change_sign = "+" if change >= 0 else ""
+        else:
+            change_emoji = "💹"
+            change_sign = ""
+            change = 0
+            change_percent = 0
+
+        # Formater le message
+        source_info = f"\n📡 Source : {data.get('source', 'Yahoo Finance')}" if 'source' in data else ""
+        message = f"""
 {change_emoji} {company_name}
 ━━━━━━━━━━━━━━━━━━━━
 💰 Prix actuel : {current_price:.2f} {currency}
 📊 Variation : {change_sign}{change:.2f} ({change_sign}{change_percent:.2f}%)
 📌 Clôture précédente : {previous_close:.2f} {currency}
 
-🕐 Dernière mise à jour : {data['timestamp'].strftime('%H:%M:%S')}
+🕐 Dernière mise à jour : {data['timestamp'].strftime('%H:%M:%S')}{source_info}
 """
+        logger.info("Message formaté, envoi en cours...")
+        await update.message.reply_text(message)
+        logger.info("Message envoyé avec succès")
 
-    await update.message.reply_text(message)
+    except Exception as e:
+        logger.error(f"ERREUR dans get_price: {e}", exc_info=True)
+        await update.message.reply_text(f"❌ Erreur: {e}")
 
 
 async def get_chart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Commande /chart - Générer un graphique de l'évolution du prix"""
-    if not context.args or len(context.args) < 1:
-        await update.message.reply_text(
-            "❌ Usage: /chart <SYMBOLE> [période]\n"
-            "Périodes : 1d, 5d, 1mo, 3mo, 6mo, 1y, 2y, 5y\n"
-            "Exemple : /chart AAPL 3mo"
-        )
-        return
-
-    symbol = context.args[0].upper()
-    period = context.args[1] if len(context.args) > 1 else '1mo'
-
-    # Valider la période
-    valid_periods = ['1d', '5d', '1mo', '3mo', '6mo', '1y', '2y', '5y', '10y']
-    if period not in valid_periods:
-        await update.message.reply_text(
-            f"❌ Période invalide. Utilisez : {', '.join(valid_periods)}"
-        )
-        return
-
-    await update.message.reply_text(f"📊 Génération du graphique pour {symbol}...")
+    logger.info(f"=== DEBUT get_chart ===")
 
     try:
-        # Récupérer les données historiques
-        ticker = yf.Ticker(symbol)
-        hist = ticker.history(period=period)
+        if not context.args or len(context.args) < 1:
+            await update.message.reply_text(
+                "❌ Usage: /chart <SYMBOLE> [période]\n"
+                "Périodes : 1d, 5d, 1mo, 3mo, 6mo, 1y, 2y, 5y\n"
+                "Exemple : /chart AAPL 3mo"
+            )
+            return
 
-        if hist.empty:
+        symbol = context.args[0].upper()
+        period = context.args[1] if len(context.args) > 1 else '1mo'
+        logger.info(f"Symbole: {symbol}, Période: {period}")
+
+        # Valider la période
+        valid_periods = ['1d', '5d', '1mo', '3mo', '6mo', '1y', '2y', '5y', '10y']
+        if period not in valid_periods:
+            await update.message.reply_text(
+                f"❌ Période invalide. Utilisez : {', '.join(valid_periods)}"
+            )
+            return
+
+        await update.message.reply_text(f"📊 Génération du graphique pour {symbol}...")
+
+        # Essayer d'abord Yahoo Finance
+        logger.info(f"Tentative Yahoo Finance pour données historiques de {symbol}")
+        hist = None
+        source = "Yahoo Finance"
+
+        try:
+            ticker = yf.Ticker(symbol)
+            hist = ticker.history(period=period)
+            logger.info(f"Yahoo Finance: {len(hist)} lignes reçues")
+
+            if hist.empty:
+                logger.warning("Yahoo Finance a retourné des données vides")
+                hist = None
+        except Exception as e:
+            logger.warning(f"Yahoo Finance a échoué: {e}")
+            hist = None
+
+        # Si Yahoo échoue, essayer Alpha Vantage
+        if hist is None or hist.empty:
+            logger.info(f"Tentative Alpha Vantage pour données historiques de {symbol}")
+            hist = get_historical_data_alphavantage(symbol, period)
+            source = "Alpha Vantage"
+
+            if hist is not None:
+                logger.info(f"Alpha Vantage: {len(hist)} lignes reçues")
+
+        # Si toujours vide, afficher erreur
+        if hist is None or hist.empty:
+            logger.error(f"Aucune source n'a retourné de données pour {symbol}")
             await update.message.reply_text(
                 f"❌ Aucune donnée disponible pour {symbol}.\n"
-                "Vérifiez le symbole."
+                "Vérifiez le symbole ou réessayez plus tard."
             )
             return
 
         # Créer le graphique
+        logger.info("Création du graphique matplotlib")
         plt.figure(figsize=(12, 6))
         plt.plot(hist.index, hist['Close'], linewidth=2, color='#2E86AB')
         plt.fill_between(hist.index, hist['Close'], alpha=0.3, color='#2E86AB')
@@ -326,21 +510,25 @@ async def get_chart(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         # Sauvegarder le graphique
         chart_filename = f'data/chart_{symbol}_{update.effective_user.id}.png'
+        logger.info(f"Sauvegarde du graphique dans {chart_filename}")
         plt.savefig(chart_filename, dpi=150, bbox_inches='tight')
         plt.close()
 
         # Envoyer le graphique
+        logger.info("Envoi du graphique à Telegram")
         with open(chart_filename, 'rb') as chart_file:
             await update.message.reply_photo(
                 photo=chart_file,
-                caption=f"📊 {symbol} - Période: {period}"
+                caption=f"📊 {symbol} - Période: {period}\n📡 Source: {source}"
             )
 
         # Nettoyer le fichier temporaire
+        logger.info("Suppression du fichier temporaire")
         os.remove(chart_filename)
+        logger.info("Graphique envoyé avec succès")
 
     except Exception as e:
-        logger.error(f"Erreur lors de la génération du graphique pour {symbol}: {e}")
+        logger.error(f"ERREUR dans get_chart: {e}", exc_info=True)
         await update.message.reply_text(
             f"❌ Erreur lors de la génération du graphique pour {symbol}.\n"
             "Vérifiez le symbole et réessayez."
@@ -372,18 +560,10 @@ async def create_alert(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # Vérifier que l'action existe
-    try:
-        ticker = yf.Ticker(symbol)
-        info = ticker.info
-        if 'regularMarketPrice' not in info and 'currentPrice' not in info:
-            await update.message.reply_text(
-                f"❌ Action '{symbol}' non trouvée."
-            )
-            return
-    except Exception as e:
-        logger.error(f"Erreur lors de la vérification de {symbol}: {e}")
+    data = get_stock_price(symbol)
+    if data is None:
         await update.message.reply_text(
-            f"❌ Impossible de vérifier l'action {symbol}."
+            f"❌ Action '{symbol}' non trouvée."
         )
         return
 
@@ -456,9 +636,13 @@ async def check_alerts(context: ContextTypes.DEFAULT_TYPE):
 
         for i, alert in enumerate(user_alerts):
             try:
-                ticker = yf.Ticker(alert['symbol'])
-                info = ticker.info
-                current_price = info.get('currentPrice') or info.get('regularMarketPrice', 0)
+                # Utiliser la fonction avec cache
+                data = get_stock_price(alert['symbol'])
+                if data is None:
+                    logger.warning(f"Impossible de récupérer le prix de {alert['symbol']}")
+                    continue
+
+                current_price = data['current_price']
 
                 triggered = False
                 if alert['condition'] == 'above' and current_price >= alert['target_price']:
@@ -471,10 +655,13 @@ async def check_alerts(context: ContextTypes.DEFAULT_TYPE):
                     message = (
                         f"🔔 ALERTE DÉCLENCHÉE !\n\n"
                         f"📌 {alert['symbol']} {condition_text} {alert['target_price']}\n"
-                        f"💰 Prix actuel : {current_price}\n"
+                        f"💰 Prix actuel : {current_price:.2f}\n"
                     )
                     await context.bot.send_message(chat_id=user_id, text=message)
                     alerts_to_remove.append(i)
+
+                # Petit délai entre chaque vérification pour éviter le rate limiting
+                await asyncio.sleep(1)
 
             except Exception as e:
                 logger.error(f"Erreur lors de la vérification de l'alerte {alert}: {e}")
@@ -482,12 +669,6 @@ async def check_alerts(context: ContextTypes.DEFAULT_TYPE):
         # Supprimer les alertes déclenchées
         for index in reversed(alerts_to_remove):
             alert_manager.remove_alert(user_id, index)
-
-
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Gestionnaire de messages pour debug"""
-    logger.info(f"Message reçu: {update.message.text if update.message else 'No message'}")
-    logger.info(f"User: {update.effective_user.id if update.effective_user else 'Unknown'}")
 
 
 async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -514,9 +695,6 @@ def main():
     application.add_handler(CommandHandler("alert", create_alert))
     application.add_handler(CommandHandler("listalerts", list_alerts))
     application.add_handler(CommandHandler("removealert", remove_alert))
-
-    # Ajouter un handler pour tous les messages non-commandes (debug)
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     # Ajouter le gestionnaire d'erreurs
     application.add_error_handler(error_handler)

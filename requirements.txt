@@ -1,5 +1,4 @@
-python-telegram-bot==20.7
-yfinance==0.2.36
+python-telegram-bot[job-queue]>=21.0
+yfinance>=0.2.50
 matplotlib==3.8.2
 python-dotenv==1.0.0
-pandas==2.1.4

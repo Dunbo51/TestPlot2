@@ -10,6 +10,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Dict, List
 import asyncio
+import time
 
 from telegram import Update
 from telegram.ext import (
@@ -39,6 +40,10 @@ TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
 
 # Fichier pour stocker les alertes
 ALERTS_FILE = 'data/alerts.json'
+
+# Cache pour les prix (éviter le rate limiting)
+price_cache = {}
+CACHE_DURATION = 60  # secondes
 
 
 class AlertManager:
@@ -101,8 +106,59 @@ class AlertManager:
 alert_manager = AlertManager(ALERTS_FILE)
 
 
+def get_stock_price(symbol: str):
+    """Récupère le prix d'une action avec cache pour éviter le rate limiting"""
+    current_time = time.time()
+
+    # Vérifier si on a une version en cache
+    if symbol in price_cache:
+        cached_data, cache_time = price_cache[symbol]
+        if current_time - cache_time < CACHE_DURATION:
+            logger.info(f"Prix de {symbol} récupéré du cache")
+            return cached_data
+
+    # Récupérer les nouvelles données
+    try:
+        ticker = yf.Ticker(symbol)
+        # Utiliser l'historique au lieu de info (moins restrictif)
+        hist = ticker.history(period="5d")
+
+        if hist.empty:
+            return None
+
+        # Récupérer le dernier prix et le prix de clôture précédent
+        current_price = hist['Close'].iloc[-1]
+        previous_close = hist['Close'].iloc[-2] if len(hist) > 1 else current_price
+
+        # Essayer de récupérer les infos supplémentaires
+        info = {}
+        try:
+            info = ticker.info
+        except Exception as e:
+            logger.warning(f"Impossible de récupérer les infos complètes pour {symbol}: {e}")
+
+        data = {
+            'current_price': float(current_price),
+            'previous_close': float(previous_close),
+            'currency': info.get('currency', 'USD'),
+            'company_name': info.get('longName', symbol),
+            'timestamp': datetime.now()
+        }
+
+        # Mettre en cache
+        price_cache[symbol] = (data, current_time)
+        logger.info(f"Prix de {symbol} mis en cache")
+
+        return data
+
+    except Exception as e:
+        logger.error(f"Erreur lors de la récupération du prix de {symbol}: {e}")
+        return None
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Commande /start - Message de bienvenue"""
+    logger.info(f"Commande /start reçue de l'utilisateur {update.effective_user.id}")
     welcome_message = """
 🤖 Bienvenue sur le Bot Actions !
 
@@ -160,6 +216,7 @@ Exemple : /removealert 0
 
 async def get_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Commande /price - Obtenir le prix actuel d'une action"""
+    logger.info(f"Commande /price reçue de l'utilisateur {update.effective_user.id}")
     if not context.args or len(context.args) < 1:
         await update.message.reply_text(
             "❌ Usage: /price <SYMBOLE>\nExemple : /price AAPL"
@@ -169,56 +226,46 @@ async def get_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
     symbol = context.args[0].upper()
     await update.message.reply_text(f"🔍 Recherche du prix de {symbol}...")
 
-    try:
-        # Récupérer les données de l'action
-        ticker = yf.Ticker(symbol)
-        info = ticker.info
+    # Récupérer les données avec cache
+    data = get_stock_price(symbol)
 
-        # Vérifier si l'action existe
-        if 'regularMarketPrice' not in info and 'currentPrice' not in info:
-            await update.message.reply_text(
-                f"❌ Action '{symbol}' non trouvée.\n"
-                "Vérifiez le symbole (ex: AAPL, TSLA, MC.PA)"
-            )
-            return
+    if data is None:
+        await update.message.reply_text(
+            f"❌ Action '{symbol}' non trouvée.\n"
+            "Vérifiez le symbole (ex: AAPL, TSLA, MC.PA)"
+        )
+        return
 
-        # Récupérer les informations
-        current_price = info.get('currentPrice') or info.get('regularMarketPrice', 0)
-        previous_close = info.get('previousClose', 0)
-        currency = info.get('currency', 'USD')
-        company_name = info.get('longName', symbol)
+    # Extraire les informations
+    current_price = data['current_price']
+    previous_close = data['previous_close']
+    currency = data['currency']
+    company_name = data['company_name']
 
-        # Calculer la variation
-        if previous_close > 0:
-            change = current_price - previous_close
-            change_percent = (change / previous_close) * 100
-            change_emoji = "📈" if change >= 0 else "📉"
-            change_sign = "+" if change >= 0 else ""
-        else:
-            change_emoji = "💹"
-            change_sign = ""
-            change = 0
-            change_percent = 0
+    # Calculer la variation
+    if previous_close > 0:
+        change = current_price - previous_close
+        change_percent = (change / previous_close) * 100
+        change_emoji = "📈" if change >= 0 else "📉"
+        change_sign = "+" if change >= 0 else ""
+    else:
+        change_emoji = "💹"
+        change_sign = ""
+        change = 0
+        change_percent = 0
 
-        # Formater le message
-        message = f"""
+    # Formater le message
+    message = f"""
 {change_emoji} {company_name}
 ━━━━━━━━━━━━━━━━━━━━
 💰 Prix actuel : {current_price:.2f} {currency}
 📊 Variation : {change_sign}{change:.2f} ({change_sign}{change_percent:.2f}%)
 📌 Clôture précédente : {previous_close:.2f} {currency}
 
-🕐 Dernière mise à jour : {datetime.now().strftime('%H:%M:%S')}
+🕐 Dernière mise à jour : {data['timestamp'].strftime('%H:%M:%S')}
 """
 
-        await update.message.reply_text(message)
-
-    except Exception as e:
-        logger.error(f"Erreur lors de la récupération du prix de {symbol}: {e}")
-        await update.message.reply_text(
-            f"❌ Erreur lors de la récupération des données pour {symbol}.\n"
-            "Vérifiez le symbole et réessayez."
-        )
+    await update.message.reply_text(message)
 
 
 async def get_chart(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -437,6 +484,12 @@ async def check_alerts(context: ContextTypes.DEFAULT_TYPE):
             alert_manager.remove_alert(user_id, index)
 
 
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Gestionnaire de messages pour debug"""
+    logger.info(f"Message reçu: {update.message.text if update.message else 'No message'}")
+    logger.info(f"User: {update.effective_user.id if update.effective_user else 'Unknown'}")
+
+
 async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Gestionnaire d'erreurs global"""
     logger.error(f"Exception while handling an update: {context.error}")
@@ -461,6 +514,9 @@ def main():
     application.add_handler(CommandHandler("alert", create_alert))
     application.add_handler(CommandHandler("listalerts", list_alerts))
     application.add_handler(CommandHandler("removealert", remove_alert))
+
+    # Ajouter un handler pour tous les messages non-commandes (debug)
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     # Ajouter le gestionnaire d'erreurs
     application.add_error_handler(error_handler)
